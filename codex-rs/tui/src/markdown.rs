@@ -1,353 +1,539 @@
-use crate::citation_regex::CITATION_REGEX;
-use codex_core::config::Config;
-use codex_core::config_types::UriBasedFileOpener;
+//! Markdown-to-ratatui rendering entry points.
+//!
+//! This module provides the public API surface that the rest of the TUI uses
+//! to turn Markdown source into terminal lines. Common entry points include:
+//!
+//! - [`render_markdown_for_viewport`] -- physical rows for widgets that measure their content.
+//! - [`append_markdown`] -- general-purpose, used for plan blocks and history
+//!   cells that already hold pre-processed markdown (no fence unwrapping).
+//! - [`append_markdown_agent`] -- for agent responses.  Runs
+//!   [`normalize_markdown_for_rendering`] first so that `` ```md ``/`` ```markdown ``
+//!   fences containing tables are stripped and `pulldown-cmark` sees raw
+//!   table syntax instead of fenced code, when `tui.rendering.tables` is enabled.
+//!
+//! ## Why fence unwrapping exists
+//!
+//! LLM agents frequently wrap tables in `` ```markdown `` fences, treating
+//! them as code.  Without unwrapping, `pulldown-cmark` parses those lines
+//! as a fenced code block and renders them as monospace code rather than a
+//! structured table.  The unwrapper is intentionally conservative: it
+//! buffers the entire fence body before deciding, only unwraps fences whose
+//! info string is `md` or `markdown` AND whose body contains a
+//! header+delimiter pair, and degrades gracefully on unclosed fences.
+use pulldown_cmark::CodeBlockKind;
+use pulldown_cmark::Event;
+use pulldown_cmark::Tag;
+use pulldown_cmark::TagEnd;
 use ratatui::text::Line;
-use ratatui::text::Span;
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
+use crate::inline_visualization::InlineVisualizationContext;
+use crate::inline_visualization::rewrite_inline_visualizations;
+use crate::markdown_render::ListSpacing;
+use crate::table_detect;
+use crate::table_detect::Fence;
+use crate::table_detect::FenceKind;
+use crate::terminal_hyperlinks::HyperlinkLine;
+
+/// Render Markdown for a widget that measures its height in terminal rows.
+/// Split overwide tokens (such as URLs) while retaining their full hyperlink destinations.
+pub(crate) fn render_markdown_for_viewport(input: &str, width: u16) -> Vec<HyperlinkLine> {
+    render_markdown_for_viewport_with_list_spacing(input, width, ListSpacing::AfterMultiline)
+}
+
+/// Render physical viewport rows with the list spacing policy of the enclosing view.
+pub(crate) fn render_markdown_for_viewport_with_list_spacing(
+    input: &str,
+    width: u16,
+    list_spacing: ListSpacing,
+) -> Vec<HyperlinkLine> {
+    let width = usize::from(width.max(1));
+    let lines = crate::markdown_render::render_markdown_lines_with_list_spacing(
+        input,
+        Some(width),
+        /*cwd*/ None,
+        &crate::markdown_render::hide_web_link_destination,
+        list_spacing,
+    );
+    let mut rows = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.width() <= width {
+            rows.push(line);
+        } else {
+            let wrapped = crate::wrapping::word_wrap_line_with_source(&line.line, width);
+            rows.extend(crate::terminal_hyperlinks::remap_source_wrapped_line(
+                &line, wrapped,
+            ));
+        }
+    }
+    rows
+}
+
+/// Render markdown source to styled ratatui lines and append them to `lines`.
+///
+/// Callers that already know the session working directory should pass it here so streamed and
+/// non-streamed rendering show the same relative path text even if the process cwd differs.
 pub(crate) fn append_markdown(
     markdown_source: &str,
+    width: Option<usize>,
+    cwd: Option<&Path>,
     lines: &mut Vec<Line<'static>>,
-    config: &Config,
 ) {
-    append_markdown_with_opener_and_cwd(markdown_source, lines, config.file_opener, &config.cwd);
+    let rendered = crate::markdown_render::render_markdown_text_with_width_and_cwd(
+        markdown_source,
+        width,
+        cwd,
+    );
+    crate::render::line_utils::push_owned_lines(&rendered.lines, lines);
 }
 
-fn append_markdown_with_opener_and_cwd(
+/// Render an agent message to styled ratatui lines.
+///
+/// Before rendering, the source is passed through [`unwrap_markdown_fences`] so that tables
+/// wrapped in `` ```md `` fences are rendered as native tables rather than code blocks.
+/// Non-markdown fences (e.g. `rust`, `sh`) are left
+/// intact.
+#[cfg(test)]
+pub(crate) fn append_markdown_agent(
     markdown_source: &str,
+    width: Option<usize>,
     lines: &mut Vec<Line<'static>>,
-    file_opener: UriBasedFileOpener,
-    cwd: &Path,
 ) {
-    // Historically, we fed the entire `markdown_source` into the renderer in
-    // one pass. However, fenced code blocks sometimes lost leading whitespace
-    // when formatted by the markdown renderer/highlighter. To preserve code
-    // block content exactly, split the source into "text" and "code" segments:
-    // - Render non-code text through `tui_markdown` (with citation rewrite).
-    // - Render code block content verbatim as plain lines without additional
-    //   formatting, preserving leading spaces.
-    for seg in split_text_and_fences(markdown_source) {
-        match seg {
-            Segment::Text(s) => {
-                let processed = rewrite_file_citations(&s, file_opener, cwd);
-                let rendered = tui_markdown::from_str(&processed);
-                crate::render::line_utils::push_owned_lines(&rendered.lines, lines);
+    let normalized = normalize_markdown_for_rendering(markdown_source);
+    let rendered = crate::markdown_render::render_markdown_text_with_width_and_cwd(
+        &normalized,
+        width,
+        /*cwd*/ None,
+    );
+    crate::render::line_utils::push_owned_lines(&rendered.lines, lines);
+}
+
+#[cfg(test)]
+pub(crate) fn render_markdown_agent_with_links_and_cwd(
+    markdown_source: &str,
+    width: Option<usize>,
+    cwd: Option<&Path>,
+) -> Vec<HyperlinkLine> {
+    render_markdown_agent_with_list_spacing(
+        markdown_source,
+        width,
+        cwd,
+        /*inline_visualization_context*/ None,
+        ListSpacing::AfterMultiline,
+    )
+}
+
+pub(crate) fn render_markdown_agent_with_list_spacing(
+    markdown_source: &str,
+    width: Option<usize>,
+    cwd: Option<&Path>,
+    inline_visualization_context: Option<&InlineVisualizationContext>,
+    list_spacing: ListSpacing,
+) -> Vec<HyperlinkLine> {
+    let rewritten = rewrite_inline_visualizations(markdown_source, inline_visualization_context);
+    let mut code_sources = Vec::new();
+    let normalized = if crate::markdown_render::preferences::current().tables {
+        unwrap_markdown_fences_with_sources(&rewritten.markdown, &mut code_sources)
+    } else {
+        Cow::Borrowed(rewritten.markdown.as_ref())
+    };
+    let is_hidden_link_destination = |destination: &str| {
+        rewritten.trusted_file_links.contains_key(destination)
+            || crate::markdown_render::preferences::hide_transcript_destination(destination)
+    };
+    let mut lines = crate::markdown_render::render_with_copy_sources(
+        &normalized,
+        width,
+        cwd,
+        &is_hidden_link_destination,
+        list_spacing,
+        code_sources,
+    )
+    .lines;
+    for hyperlink in lines.iter_mut().flat_map(|line| &mut line.hyperlinks) {
+        if let Some(link) = rewritten.trusted_file_links.get(&hyperlink.destination) {
+            hyperlink.retarget_to_trusted_file(&link.destination);
+        }
+    }
+    lines
+}
+
+/// Render an agent message and collect the block metadata needed for incremental rendering.
+///
+/// Block offsets are mapped back to `markdown_source` after Markdown table fences are unwrapped.
+/// If a normalized boundary cannot be expressed as a raw-source suffix, it is discarded so the
+/// transformed block remains mutable.
+pub(crate) fn render_streaming_markdown_agent_with_links_and_cwd(
+    markdown_source: &str,
+    width: Option<usize>,
+    cwd: Option<&Path>,
+    list_spacing: ListSpacing,
+) -> crate::markdown_render::StreamingMarkdownRender {
+    let normalized = normalize_markdown_for_rendering(markdown_source);
+    let mut rendered = crate::markdown_render::render_streaming_markdown_lines_with_width_and_cwd(
+        &normalized,
+        width,
+        cwd,
+        &crate::markdown_render::preferences::hide_transcript_destination,
+        list_spacing,
+    );
+    if normalized != markdown_source {
+        // Fence unwrapping removes opening/closing lines. A normalized tail that is still a raw
+        // suffix necessarily begins after those removed lines, so its boundary can safely be
+        // mapped back to the raw source; otherwise leave the transformed block mutable.
+        rendered.pending_math_start = rendered.pending_math_start.map(|boundary| {
+            markdown_source
+                .strip_suffix(&normalized[boundary..])
+                .map_or(0, str::len)
+        });
+        rendered.last_top_level_block_start = rendered
+            .last_top_level_block_start
+            .and_then(|boundary| markdown_source.strip_suffix(&normalized[boundary..]))
+            .map(str::len);
+        rendered.mutable_fence_start = rendered.mutable_fence_start.map(|boundary| {
+            markdown_source
+                .strip_suffix(&normalized[boundary..])
+                .map_or(0, str::len)
+        });
+    }
+    rendered
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CopyTarget {
+    Code {
+        language: Option<String>,
+        content: Arc<str>,
+    },
+    Quote(Arc<str>),
+}
+
+pub(crate) fn extract_copy_targets(markdown_source: &str) -> Vec<CopyTarget> {
+    let mut targets = Vec::new();
+    let mut quote: Option<(Range<usize>, usize, bool)> = None;
+    let mut quote_depth = 0usize;
+    let mut in_code_block = false;
+    let mut code = None;
+
+    for (event, range) in pulldown_cmark::Parser::new(markdown_source).into_offset_iter() {
+        match event {
+            Event::Start(Tag::BlockQuote) => {
+                if quote_depth == 0 {
+                    quote = Some((range, targets.len(), false));
+                }
+                quote_depth += 1;
             }
-            Segment::Code { content, .. } => {
-                // Emit the code content exactly as-is, line by line.
-                // We don't attempt syntax highlighting to avoid whitespace bugs.
-                for line in content.split_inclusive('\n') {
-                    // split_inclusive keeps the trailing \n; we want lines without it.
-                    let line = if let Some(stripped) = line.strip_suffix('\n') {
-                        stripped
-                    } else {
-                        line
-                    };
-                    let owned_line: Line<'static> = Line::from(Span::raw(line.to_string()));
-                    lines.push(owned_line);
+            Event::End(TagEnd::BlockQuote) => {
+                quote_depth = quote_depth.saturating_sub(1);
+                if quote_depth == 0 {
+                    quote = None;
                 }
             }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                in_code_block = true;
+                if let CodeBlockKind::Fenced(info) = kind {
+                    let language = info
+                        .split([',', ' ', '\t'])
+                        .next()
+                        .filter(|language| !language.is_empty())
+                        .map(str::to_owned);
+                    code = Some((language, String::new()));
+                }
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if in_code_block {
+                    if let Some((_, content)) = &mut code {
+                        if text.starts_with('\n')
+                            && range.start > 0
+                            && markdown_source.as_bytes()[range.start - 1] == b'\r'
+                        {
+                            content.push('\r');
+                        }
+                        content.push_str(&text);
+                    }
+                } else if let Some((span, position, emitted)) = &mut quote
+                    && !*emitted
+                    && !crate::git_action_directives::strip_line_directives(&text)
+                        .0
+                        .trim()
+                        .is_empty()
+                {
+                    let content = markdown_source[span.clone()]
+                        .split_inclusive('\n')
+                        .map(|line| {
+                            line.trim_start_matches(' ')
+                                .strip_prefix('>')
+                                .map_or(line, |line| line.strip_prefix(' ').unwrap_or(line))
+                        })
+                        .collect::<String>();
+                    targets.insert(*position, CopyTarget::Quote(content.into()));
+                    *emitted = true;
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+                if let Some((language, content)) = code.take() {
+                    targets.push(CopyTarget::Code {
+                        language,
+                        content: content.into(),
+                    });
+                }
+            }
+            _ => {}
         }
+    }
+
+    targets
+}
+
+/// Apply table-fence normalization only when terminal table layouts are enabled.
+pub(crate) fn normalize_markdown_for_rendering(markdown_source: &str) -> Cow<'_, str> {
+    if crate::markdown_render::preferences::current().tables {
+        unwrap_markdown_fences(markdown_source)
+    } else {
+        Cow::Borrowed(markdown_source)
     }
 }
 
-/// Rewrites file citations in `src` into markdown hyperlinks using the
-/// provided `scheme` (`vscode`, `cursor`, etc.). The resulting URI follows the
-/// format expected by VS Code-compatible file openers:
+/// Strip `` ```md ``/`` ```markdown `` fences that contain tables, emitting their content as bare
+/// markdown so `pulldown-cmark` parses the tables natively.
 ///
-/// ```text
-/// <scheme>://file<ABS_PATH>:<LINE>
-/// ```
-fn rewrite_file_citations<'a>(
-    src: &'a str,
-    file_opener: UriBasedFileOpener,
-    cwd: &Path,
+/// Fences whose info string is not `md` or `markdown` are passed through unchanged.  Markdown
+/// fences that do *not* contain a table (detected by checking for a header row + delimiter row)
+/// are also passed through so that non-table markdown inside a fence still renders as a code
+/// block.
+///
+/// The fence unwrapping is intentionally conservative: it buffers the entire fence body before
+/// deciding, and an unclosed fence at end-of-input is re-emitted with its opening line so partial
+/// streams degrade to code display.
+pub(crate) fn unwrap_markdown_fences(markdown_source: &str) -> Cow<'_, str> {
+    unwrap_markdown_fences_with_sources(markdown_source, &mut Vec::new())
+}
+
+fn unwrap_markdown_fences_with_sources<'a>(
+    markdown_source: &'a str,
+    sources: &mut Vec<crate::markdown_copy::SourceBlock>,
 ) -> Cow<'a, str> {
-    // Map enum values to the corresponding URI scheme strings.
-    let scheme: &str = match file_opener.get_scheme() {
-        Some(scheme) => scheme,
-        None => return Cow::Borrowed(src),
+    // Zero-copy fast path: most messages contain no fences at all.
+    if !markdown_source.contains("```") && !markdown_source.contains("~~~") {
+        return Cow::Borrowed(markdown_source);
+    }
+
+    fn markdown_fence_contains_table(content: &str, is_blockquoted_fence: bool) -> bool {
+        let mut previous_line: Option<&str> = None;
+        for line in content.lines() {
+            let text = if is_blockquoted_fence {
+                table_detect::strip_blockquote_prefix(line)
+            } else {
+                line
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                previous_line = None;
+                continue;
+            }
+
+            if let Some(previous) = previous_line
+                && table_detect::is_table_header_line(previous)
+                && !table_detect::is_table_delimiter_line(previous)
+                && table_detect::is_table_delimiter_line(trimmed)
+            {
+                return true;
+            }
+
+            previous_line = Some(trimmed);
+        }
+        false
+    }
+
+    fn content_from_ranges(source: &str, ranges: &[Range<usize>]) -> String {
+        let total_len: usize = ranges.iter().map(ExactSizeIterator::len).sum();
+        let mut content = String::with_capacity(total_len);
+        for range in ranges {
+            content.push_str(&source[range.start..range.end]);
+        }
+        content
+    }
+
+    struct MarkdownCandidateData {
+        fence: Fence,
+        opening_range: Range<usize>,
+        content_ranges: Vec<Range<usize>>,
+    }
+
+    // Box the large variant to keep ActiveFence small (~pointer-sized).
+    enum ActiveFence {
+        Passthrough(Fence),
+        MarkdownCandidate(Box<MarkdownCandidateData>),
+    }
+
+    let mut out = String::with_capacity(markdown_source.len());
+    let mut active_fence: Option<ActiveFence> = None;
+    let mut source_offset = 0usize;
+
+    let push_source_range = |out: &mut String, range: Range<usize>| {
+        if !range.is_empty() {
+            out.push_str(&markdown_source[range]);
+        }
     };
 
-    CITATION_REGEX.replace_all(src, |caps: &regex_lite::Captures<'_>| {
-        let file = &caps[1];
-        let start_line = &caps[2];
+    for line in markdown_source.split_inclusive('\n') {
+        let line_start = source_offset;
+        source_offset += line.len();
+        let line_range = line_start..source_offset;
 
-        // Resolve the path against `cwd` when it is relative.
-        let absolute_path = {
-            let p = Path::new(file);
-            let absolute_path = if p.is_absolute() {
-                path_clean::clean(p)
-            } else {
-                path_clean::clean(cwd.join(p))
-            };
-            // VS Code expects forward slashes even on Windows because URIs use
-            // `/` as the path separator.
-            absolute_path.to_string_lossy().replace('\\', "/")
-        };
-
-        // Render as a normal markdown link so the downstream renderer emits
-        // the hyperlink escape sequence (when supported by the terminal).
-        //
-        // In practice, sometimes multiple citations for the same file, but with a
-        // different line number, are shown sequentially, so we:
-        // - include the line number in the label to disambiguate them
-        // - add a space after the link to make it easier to read
-        format!("[{file}:{start_line}]({scheme}://file{absolute_path}:{start_line}) ")
-    })
-}
-
-// use shared helper from `line_utils`
-
-// Minimal code block splitting.
-// - Recognizes fenced blocks opened by ``` or ~~~ (allowing leading whitespace).
-//   The opening fence may include a language string which we ignore.
-//   The closing fence must be on its own line (ignoring surrounding whitespace).
-// - Additionally recognizes indented code blocks that begin after a blank line
-//   with a line starting with at least 4 spaces or a tab, and continue for
-//   consecutive lines that are blank or also indented by >= 4 spaces or a tab.
-enum Segment {
-    Text(String),
-    Code {
-        _lang: Option<String>,
-        content: String,
-    },
-}
-
-fn split_text_and_fences(src: &str) -> Vec<Segment> {
-    let mut segments = Vec::new();
-    let mut curr_text = String::new();
-    #[derive(Copy, Clone, PartialEq)]
-    enum CodeMode {
-        None,
-        Fenced,
-        Indented,
-    }
-    let mut code_mode = CodeMode::None;
-    let mut fence_token = "";
-    let mut code_lang: Option<String> = None;
-    let mut code_content = String::new();
-    // We intentionally do not require a preceding blank line for indented code blocks,
-    // since streamed model output often omits it. This favors preserving indentation.
-
-    for line in src.split_inclusive('\n') {
-        let line_no_nl = line.strip_suffix('\n');
-        let trimmed_start = match line_no_nl {
-            Some(l) => l.trim_start(),
-            None => line.trim_start(),
-        };
-        if code_mode == CodeMode::None {
-            let open = if trimmed_start.starts_with("```") {
-                Some("```")
-            } else if trimmed_start.starts_with("~~~") {
-                Some("~~~")
-            } else {
-                None
-            };
-            if let Some(tok) = open {
-                // Flush pending text segment.
-                if !curr_text.is_empty() {
-                    segments.push(Segment::Text(curr_text.clone()));
-                    curr_text.clear();
-                }
-                fence_token = tok;
-                // Capture language after the token on this line (before newline).
-                let after = &trimmed_start[tok.len()..];
-                let lang = after.trim();
-                code_lang = if lang.is_empty() {
-                    None
-                } else {
-                    Some(lang.to_string())
-                };
-                code_mode = CodeMode::Fenced;
-                code_content.clear();
-                // Do not include the opening fence line in output.
-                continue;
-            }
-            // Check for start of an indented code block: only after a blank line
-            // (or at the beginning), and the line must start with >=4 spaces or a tab.
-            let raw_line = match line_no_nl {
-                Some(l) => l,
-                None => line,
-            };
-            let leading_spaces = raw_line.chars().take_while(|c| *c == ' ').count();
-            let starts_with_tab = raw_line.starts_with('\t');
-            // Consider any line that begins with >=4 spaces or a tab to start an
-            // indented code block. This favors preserving indentation even when a
-            // preceding blank line is omitted (common in streamed model output).
-            let starts_indented_code = (leading_spaces >= 4) || starts_with_tab;
-            if starts_indented_code {
-                // Flush pending text and begin an indented code block.
-                if !curr_text.is_empty() {
-                    segments.push(Segment::Text(curr_text.clone()));
-                    curr_text.clear();
-                }
-                code_mode = CodeMode::Indented;
-                code_content.clear();
-                code_content.push_str(line);
-                // Inside code now; do not treat this line as normal text.
-                continue;
-            }
-            // Normal text line.
-            curr_text.push_str(line);
-        } else {
-            match code_mode {
-                CodeMode::Fenced => {
-                    // inside fenced code: check for closing fence on its own line
-                    let trimmed = match line_no_nl {
-                        Some(l) => l.trim(),
-                        None => line.trim(),
-                    };
-                    if trimmed == fence_token {
-                        // End code block: emit segment without fences
-                        segments.push(Segment::Code {
-                            _lang: code_lang.take(),
-                            content: code_content.clone(),
-                        });
-                        code_content.clear();
-                        code_mode = CodeMode::None;
-                        fence_token = "";
-                        continue;
+        if let Some(active) = active_fence.take() {
+            match active {
+                ActiveFence::Passthrough(fence) => {
+                    push_source_range(&mut out, line_range);
+                    if !fence.closes(line) {
+                        active_fence = Some(ActiveFence::Passthrough(fence));
                     }
-                    // Accumulate code content exactly as-is.
-                    code_content.push_str(line);
                 }
-                CodeMode::Indented => {
-                    // Continue while the line is blank, or starts with >=4 spaces, or a tab.
-                    let raw_line = match line_no_nl {
-                        Some(l) => l,
-                        None => line,
-                    };
-                    let is_blank = raw_line.trim().is_empty();
-                    let leading_spaces = raw_line.chars().take_while(|c| *c == ' ').count();
-                    let starts_with_tab = raw_line.starts_with('\t');
-                    if is_blank || leading_spaces >= 4 || starts_with_tab {
-                        code_content.push_str(line);
+                ActiveFence::MarkdownCandidate(mut data) => {
+                    if data.fence.closes(line) {
+                        if markdown_fence_contains_table(
+                            &content_from_ranges(markdown_source, &data.content_ranges),
+                            data.fence.is_blockquoted,
+                        ) {
+                            let start = out.len();
+                            for range in data.content_ranges {
+                                push_source_range(&mut out, range);
+                            }
+                            let fenced = &markdown_source[data.opening_range.start..line_range.end];
+                            if let Some(CopyTarget::Code { content, .. }) =
+                                extract_copy_targets(fenced)
+                                    .into_iter()
+                                    .find(|target| matches!(target, CopyTarget::Code { .. }))
+                            {
+                                sources.push(crate::markdown_copy::SourceBlock {
+                                    range: start..out.len(),
+                                    content,
+                                });
+                            }
+                        } else {
+                            push_source_range(&mut out, data.opening_range);
+                            for range in data.content_ranges {
+                                push_source_range(&mut out, range);
+                            }
+                            push_source_range(&mut out, line_range);
+                        }
                     } else {
-                        // Close the indented code block and reprocess this line as normal text.
-                        segments.push(Segment::Code {
-                            _lang: None,
-                            content: code_content.clone(),
-                        });
-                        code_content.clear();
-                        code_mode = CodeMode::None;
-                        // Now handle current line as text.
-                        curr_text.push_str(line);
+                        data.content_ranges.push(line_range);
+                        active_fence = Some(ActiveFence::MarkdownCandidate(data));
                     }
                 }
-                CodeMode::None => unreachable!(),
+            }
+            continue;
+        }
+
+        if let Some(fence) = Fence::open(line) {
+            if fence.kind == FenceKind::Markdown {
+                active_fence = Some(ActiveFence::MarkdownCandidate(Box::new(
+                    MarkdownCandidateData {
+                        fence,
+                        opening_range: line_range,
+                        content_ranges: Vec::new(),
+                    },
+                )));
+            } else {
+                push_source_range(&mut out, line_range);
+                active_fence = Some(ActiveFence::Passthrough(fence));
+            }
+            continue;
+        }
+
+        push_source_range(&mut out, line_range);
+    }
+
+    if let Some(active) = active_fence {
+        match active {
+            ActiveFence::Passthrough(_) => {}
+            ActiveFence::MarkdownCandidate(data) => {
+                push_source_range(&mut out, data.opening_range);
+                for range in data.content_ranges {
+                    push_source_range(&mut out, range);
+                }
             }
         }
     }
 
-    if code_mode != CodeMode::None {
-        // Unterminated code fence: treat accumulated content as a code segment.
-        segments.push(Segment::Code {
-            _lang: code_lang.take(),
-            content: code_content.clone(),
-        });
-    } else if !curr_text.is_empty() {
-        segments.push(Segment::Text(curr_text.clone()));
-    }
-
-    segments
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+    use ratatui::text::Line;
 
     #[test]
-    fn citation_is_rewritten_with_absolute_path() {
-        let markdown = "See 【F:/src/main.rs†L42-L50】 for details.";
-        let cwd = Path::new("/workspace");
-        let result = rewrite_file_citations(markdown, UriBasedFileOpener::VsCode, cwd);
-
+    fn copy_targets_preserve_fenced_code_language_and_exact_content() {
+        let markdown =
+            "```python title=example\nprint('hi')\n```\n\n    ignored()\n\n~~~\nplain()\n~~~";
         assert_eq!(
-            "See [/src/main.rs:42](vscode://file/src/main.rs:42)  for details.",
-            result
-        );
-    }
-
-    #[test]
-    fn citation_is_rewritten_with_relative_path() {
-        let markdown = "Refer to 【F:lib/mod.rs†L5】 here.";
-        let cwd = Path::new("/home/user/project");
-        let result = rewrite_file_citations(markdown, UriBasedFileOpener::Windsurf, cwd);
-
-        assert_eq!(
-            "Refer to [lib/mod.rs:5](windsurf://file/home/user/project/lib/mod.rs:5)  here.",
-            result
-        );
-    }
-
-    #[test]
-    fn citation_followed_by_space_so_they_do_not_run_together() {
-        let markdown = "References on lines 【F:src/foo.rs†L24】【F:src/foo.rs†L42】";
-        let cwd = Path::new("/home/user/project");
-        let result = rewrite_file_citations(markdown, UriBasedFileOpener::VsCode, cwd);
-
-        assert_eq!(
-            "References on lines [src/foo.rs:24](vscode://file/home/user/project/src/foo.rs:24) [src/foo.rs:42](vscode://file/home/user/project/src/foo.rs:42) ",
-            result
-        );
-    }
-
-    #[test]
-    fn citation_unchanged_without_file_opener() {
-        let markdown = "Look at 【F:file.rs†L1】.";
-        let cwd = Path::new("/");
-        let unchanged = rewrite_file_citations(markdown, UriBasedFileOpener::VsCode, cwd);
-        // The helper itself always rewrites – this test validates behaviour of
-        // append_markdown when `file_opener` is None.
-        let mut out = Vec::new();
-        append_markdown_with_opener_and_cwd(markdown, &mut out, UriBasedFileOpener::None, cwd);
-        // Convert lines back to string for comparison.
-        let rendered: String = out
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .map(|s| s.content.clone())
-            .collect::<Vec<_>>()
-            .join("");
-        assert_eq!(markdown, rendered);
-        // Ensure helper rewrites.
-        assert_ne!(markdown, unchanged);
-    }
-
-    #[test]
-    fn fenced_code_blocks_preserve_leading_whitespace() {
-        let src = "```\n  indented\n\t\twith tabs\n    four spaces\n```\n";
-        let cwd = Path::new("/");
-        let mut out = Vec::new();
-        append_markdown_with_opener_and_cwd(src, &mut out, UriBasedFileOpener::None, cwd);
-        let rendered: Vec<String> = out
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.clone())
-                    .collect::<String>()
-            })
-            .collect();
-        assert_eq!(
-            rendered,
+            extract_copy_targets(markdown),
             vec![
-                "  indented".to_string(),
-                "\t\twith tabs".to_string(),
-                "    four spaces".to_string()
+                CopyTarget::Code {
+                    language: Some("python".to_string()),
+                    content: Arc::from("print('hi')\n"),
+                },
+                CopyTarget::Code {
+                    language: None,
+                    content: Arc::from("plain()\n"),
+                },
+            ]
+        );
+        assert_eq!(
+            extract_copy_targets("```powershell\r\nGet-Item .\r\nWrite-Output ok\r\n```\r\n"),
+            vec![CopyTarget::Code {
+                language: Some("powershell".to_string()),
+                content: Arc::from("Get-Item .\r\nWrite-Output ok\r\n"),
+            }]
+        );
+    }
+
+    #[test]
+    fn copy_targets_preserve_nested_quote_markdown_and_source_order() {
+        let markdown = "> outer **bold**\n> > inner *quote*\n> ```sh\n> nested()\n> ```\n";
+        assert_eq!(
+            extract_copy_targets(markdown),
+            vec![
+                CopyTarget::Quote(Arc::from(
+                    "outer **bold**\n> inner *quote*\n```sh\nnested()\n```\n"
+                )),
+                CopyTarget::Code {
+                    language: Some("sh".to_string()),
+                    content: Arc::from("nested()\n"),
+                },
             ]
         );
     }
 
     #[test]
-    fn citations_not_rewritten_inside_code_blocks() {
-        let src = "Before 【F:/x.rs†L1】\n```\nInside 【F:/x.rs†L2】\n```\nAfter 【F:/x.rs†L3】\n";
-        let cwd = Path::new("/");
-        let mut out = Vec::new();
-        append_markdown_with_opener_and_cwd(src, &mut out, UriBasedFileOpener::VsCode, cwd);
-        let rendered: Vec<String> = out
+    fn copy_targets_exclude_blockquotes_without_prose() {
+        let markdown = concat!(
+            "> > ::git-stage{cwd=\"/repo\"}\n\n",
+            "> ::git-stage{cwd=\"/repo\"}\n> ```sh\n> code()\n> ```\n\n",
+            "> quoted prose\n"
+        );
+        assert_eq!(
+            extract_copy_targets(markdown),
+            vec![
+                CopyTarget::Code {
+                    language: Some("sh".to_string()),
+                    content: Arc::from("code()\n"),
+                },
+                CopyTarget::Quote(Arc::from("quoted prose\n")),
+            ]
+        );
+    }
+
+    fn lines_to_strings(lines: &[Line<'static>]) -> Vec<String> {
+        lines
             .iter()
             .map(|l| {
                 l.spans
@@ -355,70 +541,39 @@ mod tests {
                     .map(|s| s.content.clone())
                     .collect::<String>()
             })
-            .collect();
-        // Expect first and last lines rewritten, middle line unchanged.
-        assert!(rendered[0].contains("vscode://file"));
-        assert_eq!(rendered[1], "Inside 【F:/x.rs†L2】");
-        assert!(matches!(rendered.last(), Some(s) if s.contains("vscode://file")));
+            .collect()
+    }
+
+    #[test]
+    fn citations_render_as_plain_text() {
+        let src = "Before 【F:/x.rs†L1】\nAfter 【F:/x.rs†L3】\n";
+        let mut out = Vec::new();
+        append_markdown(src, /*width*/ None, /*cwd*/ None, &mut out);
+        let rendered = lines_to_strings(&out);
+        assert_eq!(
+            rendered,
+            vec![
+                "Before 【F:/x.rs†L1】".to_string(),
+                "After 【F:/x.rs†L3】".to_string()
+            ]
+        );
     }
 
     #[test]
     fn indented_code_blocks_preserve_leading_whitespace() {
-        let src = "Before\n    code 1\n\tcode with tab\n        code 2\nAfter\n";
-        let cwd = Path::new("/");
+        // Basic sanity: indented code with surrounding blank lines should produce the indented line.
+        let src = "Before\n\n    code 1\n\nAfter\n";
         let mut out = Vec::new();
-        append_markdown_with_opener_and_cwd(src, &mut out, UriBasedFileOpener::None, cwd);
-        let rendered: Vec<String> = out
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.clone())
-                    .collect::<String>()
-            })
-            .collect();
-        assert_eq!(
-            rendered,
-            vec![
-                "Before".to_string(),
-                "    code 1".to_string(),
-                "\tcode with tab".to_string(),
-                "        code 2".to_string(),
-                "After".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn citations_not_rewritten_inside_indented_code_blocks() {
-        let src = "Start 【F:/x.rs†L1】\n\n    Inside 【F:/x.rs†L2】\n\nEnd 【F:/x.rs†L3】\n";
-        let cwd = Path::new("/");
-        let mut out = Vec::new();
-        append_markdown_with_opener_and_cwd(src, &mut out, UriBasedFileOpener::VsCode, cwd);
-        let rendered: Vec<String> = out
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.clone())
-                    .collect::<String>()
-            })
-            .collect();
-        // Expect first and last lines rewritten, and the indented code line present
-        // unchanged (citations inside not rewritten). We do not assert on blank
-        // separator lines since the markdown renderer may normalize them.
-        assert!(rendered.iter().any(|s| s.contains("vscode://file")));
-        assert!(rendered.iter().any(|s| s == "    Inside 【F:/x.rs†L2】"));
+        append_markdown(src, /*width*/ None, /*cwd*/ None, &mut out);
+        let lines = lines_to_strings(&out);
+        assert_eq!(lines, vec!["Before", "", "    code 1", "", "After"]);
     }
 
     #[test]
     fn append_markdown_preserves_full_text_line() {
-        use codex_core::config_types::UriBasedFileOpener;
-        use std::path::Path;
         let src = "Hi! How can I help with codex-rs today? Want me to explore the repo, run tests, or work on a specific change?\n";
-        let cwd = Path::new("/");
         let mut out = Vec::new();
-        append_markdown_with_opener_and_cwd(src, &mut out, UriBasedFileOpener::None, cwd);
+        append_markdown(src, /*width*/ None, /*cwd*/ None, &mut out);
         assert_eq!(
             out.len(),
             1,
@@ -434,5 +589,146 @@ mod tests {
             rendered,
             "Hi! How can I help with codex-rs today? Want me to explore the repo, run tests, or work on a specific change?"
         );
+    }
+
+    #[test]
+    fn append_markdown_matches_tui_markdown_for_ordered_item() {
+        let mut out = Vec::new();
+        append_markdown(
+            "1. Tight item\n",
+            /*width*/ None,
+            /*cwd*/ None,
+            &mut out,
+        );
+        let lines = lines_to_strings(&out);
+        assert_eq!(lines, vec!["1. Tight item".to_string()]);
+    }
+
+    #[test]
+    fn append_markdown_keeps_ordered_list_line_unsplit_in_context() {
+        let src = "Loose vs. tight list items:\n1. Tight item\n";
+        let mut out = Vec::new();
+        append_markdown(src, /*width*/ None, /*cwd*/ None, &mut out);
+
+        let lines = lines_to_strings(&out);
+
+        // Expect to find the ordered list line rendered as a single line,
+        // not split into a marker-only line followed by the text.
+        assert!(
+            lines.iter().any(|s| s == "1. Tight item"),
+            "expected '1. Tight item' rendered as a single line; got: {lines:?}"
+        );
+        assert!(
+            !lines
+                .windows(2)
+                .any(|w| w[0].trim_end() == "1." && w[1] == "Tight item"),
+            "did not expect a split into ['1.', 'Tight item']; got: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn append_markdown_agent_unwraps_markdown_fences_for_table_rendering() {
+        let src = "```markdown\n| A | B |\n|---|---|\n| 1 | 2 |\n```\n";
+        let mut out = Vec::new();
+        append_markdown_agent(src, /*width*/ None, &mut out);
+        let rendered = lines_to_strings(&out);
+        assert!(rendered.iter().any(|line| line.contains('━')));
+        assert!(rendered.iter().any(|line| line.contains(" 1      2")));
+    }
+
+    #[test]
+    fn append_markdown_agent_unwraps_markdown_fences_for_no_outer_table_rendering() {
+        let src = "```md\nCol A | Col B | Col C\n--- | --- | ---\nx | y | z\n10 | 20 | 30\n```\n";
+        let mut out = Vec::new();
+        append_markdown_agent(src, /*width*/ None, &mut out);
+        let rendered = lines_to_strings(&out);
+        assert!(rendered.iter().any(|line| line.contains('━')));
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains(" Col A    Col B    Col C"))
+        );
+        assert!(
+            !rendered
+                .iter()
+                .any(|line| line.trim() == "Col A | Col B | Col C")
+        );
+    }
+
+    #[test]
+    fn append_markdown_agent_unwraps_markdown_fences_for_two_column_no_outer_table() {
+        let src = "```md\nA | B\n--- | ---\nleft | right\n```\n";
+        let mut out = Vec::new();
+        append_markdown_agent(src, /*width*/ None, &mut out);
+        let rendered = lines_to_strings(&out);
+        assert!(rendered.iter().any(|line| line.contains('━')));
+        assert!(rendered.iter().any(|line| line.contains(" left    right")));
+        assert!(!rendered.iter().any(|line| line.trim() == "A | B"));
+    }
+
+    #[test]
+    fn append_markdown_agent_unwraps_markdown_fences_for_single_column_table() {
+        let src = "```md\n| Only |\n|---|\n| value |\n```\n";
+        let mut out = Vec::new();
+        append_markdown_agent(src, /*width*/ None, &mut out);
+        let rendered = lines_to_strings(&out);
+        assert!(rendered.iter().any(|line| line.contains('━')));
+        assert!(!rendered.iter().any(|line| line.trim() == "| Only |"));
+    }
+
+    #[test]
+    fn append_markdown_agent_keeps_non_markdown_fences_as_code() {
+        let src = "```rust\n| A | B |\n|---|---|\n| 1 | 2 |\n```\n";
+        let mut out = Vec::new();
+        append_markdown_agent(src, /*width*/ None, &mut out);
+        let rendered = lines_to_strings(&out);
+        assert_eq!(
+            rendered,
+            vec![
+                "| A | B |".to_string(),
+                "|---|---|".to_string(),
+                "| 1 | 2 |".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn append_markdown_agent_unwraps_blockquoted_markdown_fence_table() {
+        let src = "> ```markdown\n> | A | B |\n> |---|---|\n> | 1 | 2 |\n> ```\n";
+        let rendered = unwrap_markdown_fences(src);
+        assert!(
+            !rendered.contains("```"),
+            "expected markdown fence markers to be removed: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn append_markdown_agent_keeps_non_blockquoted_markdown_fence_with_blockquote_table_example() {
+        let src = "```markdown\n> | A | B |\n> |---|---|\n> | 1 | 2 |\n```\n";
+        let normalized = unwrap_markdown_fences(src);
+        assert_eq!(normalized, src);
+    }
+
+    #[test]
+    fn append_markdown_agent_keeps_markdown_fence_when_content_is_not_table() {
+        let src = "```markdown\n**bold**\n```\n";
+        let mut out = Vec::new();
+        append_markdown_agent(src, /*width*/ None, &mut out);
+        let rendered = lines_to_strings(&out);
+        assert_eq!(rendered, vec!["**bold**".to_string()]);
+    }
+
+    #[test]
+    fn unwrap_markdown_fences_repro_keeps_fence_without_header_delimiter_pair() {
+        let src = "```markdown\n| A | B |\nnot a delimiter row\n| --- | --- |\n# Heading\n```\n";
+        let normalized = unwrap_markdown_fences(src);
+        assert_eq!(normalized, src);
+    }
+
+    #[test]
+    fn append_markdown_agent_keeps_markdown_fence_with_blank_line_between_header_and_delimiter() {
+        let src = "```markdown\n| A | B |\n\n|---|---|\n| 1 | 2 |\n```\n";
+        let rendered = unwrap_markdown_fences(src);
+        assert_eq!(rendered, src);
     }
 }

@@ -1,88 +1,207 @@
 [package]
-edition = "2024"
+edition.workspace = true
+license.workspace = true
 name = "codex-core"
-version = { workspace = true }
+version.workspace = true
 
 [lib]
 name = "codex_core"
 path = "src/lib.rs"
-doctest = false
 
 [lints]
 workspace = true
 
 [dependencies]
-anyhow = "1"
-async-channel = "2.3.1"
-base64 = "0.22"
-bytes = "1.10.1"
-chrono = { version = "0.4", features = ["serde"] }
-codex-apply-patch = { path = "../apply-patch" }
-codex-login = { path = "../login" }
-codex-mcp-client = { path = "../mcp-client" }
-codex-protocol = { path = "../protocol" }
-dirs = "6"
-env-flags = "0.1.1"
-eventsource-stream = "0.2.3"
-futures = "0.3"
-libc = "0.2.175"
-mcp-types = { path = "../mcp-types" }
-mime_guess = "2.0"
-os_info = "3.12.0"
-portable-pty = "0.9.0"
-rand = "0.9"
-regex-lite = "0.1.6"
-reqwest = { version = "0.12", features = ["json", "stream"] }
-serde = { version = "1", features = ["derive"] }
-serde_bytes = "0.11"
-serde_json = "1"
-sha1 = "0.10.6"
-shlex = "1.3.0"
-similar = "2.7.0"
-strum_macros = "0.27.2"
-tempfile = "3"
-thiserror = "2.0.12"
-time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
-tokio = { version = "1", features = [
+codex-thread-context-ids = { workspace = true }
+codex-utils-process = { workspace = true }
+anyhow = { workspace = true }
+arc-swap = { workspace = true }
+async-channel = { workspace = true }
+base64 = { workspace = true }
+bm25 = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+codex-analytics = { workspace = true }
+codex-agent-graph-store = { workspace = true }
+codex-agent-roles = { workspace = true }
+codex-api = { workspace = true }
+codex-app-server-protocol = { workspace = true }
+codex-apply-patch = { workspace = true }
+codex-async-utils = { workspace = true }
+codex-attachment-store = { workspace = true }
+codex-client = { workspace = true }
+codex-code-mode = { workspace = true }
+codex-connectors = { workspace = true }
+codex-context-fragments = { workspace = true }
+codex-config = { workspace = true }
+codex-core-plugins = { workspace = true }
+codex-diagnostics = { workspace = true }
+codex-direct-tool-timing = { workspace = true }
+codex-environment-id = { workspace = true }
+codex-exec-server = { workspace = true }
+codex-extension-api = { workspace = true }
+codex-extension-items = { workspace = true }
+codex-features = { workspace = true }
+codex-feedback = { workspace = true }
+codex-file-system = { workspace = true }
+codex-login = { workspace = true }
+codex-memories-read = { workspace = true }
+codex-mcp = { workspace = true }
+codex-model-provider-info = { workspace = true }
+codex-models-manager = { workspace = true }
+codex-shell-command = { workspace = true }
+codex-execpolicy = { workspace = true }
+codex-git-utils = { workspace = true }
+codex-guardian-context = { workspace = true }
+codex-guardian-reviewer = { workspace = true }
+codex-history = { workspace = true }
+codex-hooks = { workspace = true }
+codex-http-client = { workspace = true }
+codex-install-context = { workspace = true }
+codex-network-proxy = { workspace = true }
+codex-otel = { workspace = true }
+codex-plugin = { workspace = true }
+codex-model-provider = { workspace = true }
+codex-protocol = { workspace = true }
+codex-response-debug-context = { workspace = true }
+codex-prompts = { workspace = true }
+codex-rollout = { workspace = true }
+codex-rollout-trace = { workspace = true }
+codex-runtime-agent-instance = { workspace = true }
+codex-rmcp-client = { workspace = true }
+codex-sandboxing = { workspace = true }
+codex-secrets = { workspace = true }
+codex-skills = { workspace = true }
+codex-skills-extension = { workspace = true }
+codex-state = { workspace = true }
+codex-statsig = { workspace = true }
+codex-terminal-detection = { workspace = true }
+codex-thread-store = { workspace = true }
+codex-tool-call-id = { workspace = true }
+codex-tools = { workspace = true }
+codex-turn-milestones = { workspace = true }
+codex-user-input = { workspace = true }
+codex-utils-absolute-path = { workspace = true }
+codex-utils-audio = { workspace = true }
+codex-utils-cache = { workspace = true }
+codex-utils-cached-str = { workspace = true }
+codex-utils-critical-path = { workspace = true }
+codex-utils-git-discovery = { workspace = true }
+codex-utils-head-tail-buffer = { workspace = true }
+codex-utils-image = { workspace = true }
+codex-utils-home-dir = { workspace = true }
+codex-utils-output-truncation = { workspace = true }
+codex-utils-path = { workspace = true }
+codex-utils-path-uri = { workspace = true }
+codex-utils-plugins = { workspace = true }
+codex-utils-pty = { workspace = true }
+codex-utils-string = { workspace = true }
+codex-utils-stream-parser = { workspace = true }
+codex-windows-sandbox = { package = "codex-windows-sandbox", path = "../windows-sandbox-rs" }
+dirs = { workspace = true }
+dunce = { workspace = true }
+eventsource-stream = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+http-body-util = "0.1.3"
+hyper-util = { workspace = true }
+iana-time-zone = { workspace = true }
+image = { workspace = true, features = ["jpeg", "png", "webp"] }
+indexmap = { workspace = true }
+libc = { workspace = true }
+once_cell = { workspace = true }
+rand = { workspace = true }
+regex-lite = { workspace = true }
+rmcp = { workspace = true, default-features = false, features = [
+    "base64",
+    "macros",
+    "schemars",
+    "server",
+] }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+os_info = { workspace = true }
+sys-locale = { workspace = true }
+sha1 = { workspace = true }
+shlex = { workspace = true }
+similar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = [
     "io-std",
     "macros",
     "process",
     "rt-multi-thread",
     "signal",
 ] }
-tokio-util = "0.7.16"
-toml = "0.9.5"
-toml_edit = "0.23.4"
-tracing = { version = "0.1.41", features = ["log"] }
-tree-sitter = "0.25.8"
-tree-sitter-bash = "0.25.0"
-uuid = { version = "1", features = ["serde", "v4"] }
-whoami = "1.6.1"
-wildmatch = "2.4.0"
-
-
-[target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4.1"
-seccompiler = "0.5.0"
+tokio-util = { workspace = true, features = ["rt"] }
+toml = { workspace = true }
+toml_edit = { workspace = true }
+tonic = { workspace = true }
+tower = { version = "0.5.3", features = ["util"] }
+tracing = { workspace = true, features = ["log"] }
+url = { workspace = true }
+uuid = { workspace = true, features = ["serde", "v4", "v5", "v7"] }
+which = { workspace = true }
 
 # Build OpenSSL from source for musl builds.
 [target.x86_64-unknown-linux-musl.dependencies]
-openssl-sys = { version = "*", features = ["vendored"] }
+openssl-sys = { workspace = true, features = ["vendored"] }
 
 # Build OpenSSL from source for musl builds.
 [target.aarch64-unknown-linux-musl.dependencies]
-openssl-sys = { version = "*", features = ["vendored"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-which = "6"
+openssl-sys = { workspace = true, features = ["vendored"] }
 
 [dev-dependencies]
-assert_cmd = "2"
-core_test_support = { path = "tests/common" }
-maplit = "1.0.2"
-predicates = "3"
-pretty_assertions = "1.4.1"
-tempfile = "3"
-tokio-test = "0.4"
-walkdir = "2.5.0"
-wiremock = "0.6"
+codex-thread-context-ids-test-support = { workspace = true }
+codex-message-board = { workspace = true }
+codex-agent-message-board-host = { workspace = true }
+assert_cmd = { workspace = true }
+assert_matches = { workspace = true }
+codex-exec-server-test-support = { workspace = true }
+codex-image-generation-extension = { workspace = true }
+codex-home = { workspace = true }
+codex-mcp-extension = { workspace = true }
+codex-message-board-mcp = { workspace = true }
+codex-otel = { workspace = true }
+codex-protocol-test-support = { workspace = true }
+codex-test-binary-support = { workspace = true }
+codex-utils-cargo-bin = { workspace = true }
+codex-utils-redacted-string = { workspace = true }
+codex-utils-rustls-provider = { workspace = true }
+codex-web-search-extension = { workspace = true }
+codex-windows-sandbox-test-support = { workspace = true }
+core_test_support = { workspace = true }
+ctor = { workspace = true }
+insta = { workspace = true }
+maplit = { workspace = true }
+opentelemetry = { workspace = true }
+predicates = { workspace = true }
+pretty_assertions = { workspace = true }
+rcgen = { workspace = true }
+test-case = "3.3.1"
+opentelemetry_sdk = { workspace = true, features = [
+    "experimental_metrics_custom_reader",
+    "metrics",
+] }
+serial_test = { workspace = true }
+tempfile = { workspace = true }
+test-log = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
+tracing-test = { workspace = true, features = ["no-env-filter"] }
+walkdir = { workspace = true }
+whoami = { workspace = true }
+wiremock = { workspace = true }
+zstd = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[package.metadata.cargo-shear]
+ignored = ["openssl-sys"]
+ignored-paths = [
+    "tests/remote_env_windows/*.rs",
+]

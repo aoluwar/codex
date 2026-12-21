@@ -1,584 +1,648 @@
-use codex_common::elapsed::format_duration;
-use codex_common::elapsed::format_elapsed;
+use std::collections::HashMap;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+
+use codex_app_server_protocol::CommandExecutionStatus;
+use codex_app_server_protocol::McpToolCallStatus;
+use codex_app_server_protocol::PatchApplyStatus;
+use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol::ThreadItemPayload;
+use codex_app_server_protocol::ThreadTokenUsage;
+use codex_app_server_protocol::TurnError;
+use codex_app_server_protocol::TurnStatus;
 use codex_core::config::Config;
-use codex_core::plan_tool::UpdatePlanArgs;
-use codex_core::protocol::AgentMessageDeltaEvent;
-use codex_core::protocol::AgentMessageEvent;
-use codex_core::protocol::AgentReasoningDeltaEvent;
-use codex_core::protocol::AgentReasoningRawContentDeltaEvent;
-use codex_core::protocol::AgentReasoningRawContentEvent;
-use codex_core::protocol::BackgroundEventEvent;
-use codex_core::protocol::ErrorEvent;
-use codex_core::protocol::Event;
-use codex_core::protocol::EventMsg;
-use codex_core::protocol::ExecCommandBeginEvent;
-use codex_core::protocol::ExecCommandEndEvent;
-use codex_core::protocol::FileChange;
-use codex_core::protocol::McpInvocation;
-use codex_core::protocol::McpToolCallBeginEvent;
-use codex_core::protocol::McpToolCallEndEvent;
-use codex_core::protocol::PatchApplyBeginEvent;
-use codex_core::protocol::PatchApplyEndEvent;
-use codex_core::protocol::SessionConfiguredEvent;
-use codex_core::protocol::StreamErrorEvent;
-use codex_core::protocol::TaskCompleteEvent;
-use codex_core::protocol::TurnAbortReason;
-use codex_core::protocol::TurnDiffEvent;
-use codex_core::protocol::WebSearchBeginEvent;
+use codex_exec_server::BoundOutput;
+use codex_model_provider_info::WireApi;
+use codex_protocol::num_format::format_with_separators;
+use codex_protocol::protocol::SessionConfiguredEvent;
+use codex_utils_cli::sanitize_terminal_text;
+use codex_utils_path_uri::PathUri;
+use codex_utils_sandbox_summary::summarize_permission_profile;
 use owo_colors::OwoColorize;
 use owo_colors::Style;
-use shlex::try_join;
-use std::collections::HashMap;
-use std::io::Write;
-use std::path::PathBuf;
-use std::time::Instant;
 
 use crate::event_processor::CodexStatus;
 use crate::event_processor::EventProcessor;
-use crate::event_processor::handle_last_message;
-use codex_common::create_config_summary_entries;
 
-/// This should be configurable. When used in CI, users may not want to impose
-/// a limit so they can see the full transcript.
-const MAX_OUTPUT_LINES_FOR_EXEC_TOOL_CALL: usize = 20;
 pub(crate) struct EventProcessorWithHumanOutput {
-    call_id_to_command: HashMap<String, ExecCommandBegin>,
-    call_id_to_patch: HashMap<String, PatchApplyBegin>,
-
-    // To ensure that --color=never is respected, ANSI escapes _must_ be added
-    // using .style() with one of these fields. If you need a new style, add a
-    // new field here.
+    output: crate::event_processor::ExecOutput,
     bold: Style,
-    italic: Style,
+    cyan: Style,
     dimmed: Style,
-
+    green: Style,
+    italic: Style,
     magenta: Style,
     red: Style,
-    green: Style,
-    cyan: Style,
-
-    /// Whether to include `AgentReasoning` events in the output.
+    yellow: Style,
     show_agent_reasoning: bool,
     show_raw_agent_reasoning: bool,
-    answer_started: bool,
-    reasoning_started: bool,
-    raw_reasoning_started: bool,
     last_message_path: Option<PathBuf>,
+    final_message: Option<String>,
+    final_message_rendered: bool,
+    emit_final_message_on_shutdown: bool,
+    last_total_token_usage: Option<ThreadTokenUsage>,
+    last_turn_diff: String,
+    running_mcp_calls: HashMap<String, (String, String)>,
 }
 
 impl EventProcessorWithHumanOutput {
     pub(crate) fn create_with_ansi(
         with_ansi: bool,
-        config: &Config,
+        config: Option<&Config>,
         last_message_path: Option<PathBuf>,
     ) -> Self {
-        let call_id_to_command = HashMap::new();
-        let call_id_to_patch = HashMap::new();
-
-        if with_ansi {
-            Self {
-                call_id_to_command,
-                call_id_to_patch,
-                bold: Style::new().bold(),
-                italic: Style::new().italic(),
-                dimmed: Style::new().dimmed(),
-                magenta: Style::new().magenta(),
-                red: Style::new().red(),
-                green: Style::new().green(),
-                cyan: Style::new().cyan(),
-                show_agent_reasoning: !config.hide_agent_reasoning,
-                show_raw_agent_reasoning: config.show_raw_agent_reasoning,
-                answer_started: false,
-                reasoning_started: false,
-                raw_reasoning_started: false,
-                last_message_path,
-            }
-        } else {
-            Self {
-                call_id_to_command,
-                call_id_to_patch,
-                bold: Style::new(),
-                italic: Style::new(),
-                dimmed: Style::new(),
-                magenta: Style::new(),
-                red: Style::new(),
-                green: Style::new(),
-                cyan: Style::new(),
-                show_agent_reasoning: !config.hide_agent_reasoning,
-                show_raw_agent_reasoning: config.show_raw_agent_reasoning,
-                answer_started: false,
-                reasoning_started: false,
-                raw_reasoning_started: false,
-                last_message_path,
-            }
+        let style = |styled: Style, plain: Style| if with_ansi { styled } else { plain };
+        Self {
+            output: Default::default(),
+            bold: style(Style::new().bold(), Style::new()),
+            cyan: style(Style::new().cyan(), Style::new()),
+            dimmed: style(Style::new().dimmed(), Style::new()),
+            green: style(Style::new().green(), Style::new()),
+            italic: style(Style::new().italic(), Style::new()),
+            magenta: style(Style::new().magenta(), Style::new()),
+            red: style(Style::new().red(), Style::new()),
+            yellow: style(Style::new().yellow(), Style::new()),
+            show_agent_reasoning: config.is_none_or(|config| !config.hide_agent_reasoning),
+            show_raw_agent_reasoning: config.is_some_and(|config| config.show_raw_agent_reasoning),
+            last_message_path,
+            final_message: None,
+            final_message_rendered: false,
+            emit_final_message_on_shutdown: false,
+            last_total_token_usage: None,
+            last_turn_diff: String::new(),
+            running_mcp_calls: HashMap::new(),
         }
     }
-}
 
-struct ExecCommandBegin {
-    command: Vec<String>,
-}
+    fn render_turn_error(&mut self, error: &TurnError) {
+        self.output.stderr(format_args!(
+            "{} {}",
+            "ERROR:".style(self.red).style(self.bold),
+            sanitize_terminal_text(error.message.as_str().into())
+        ));
+    }
 
-struct PatchApplyBegin {
-    start_time: Instant,
-    auto_approved: bool,
-}
+    fn render_item_started(&mut self, item: &ThreadItemPayload) {
+        match item {
+            ThreadItemPayload::CommandExecution { command, cwd, .. } => {
+                self.output.stderr(format_args!(
+                    "{}\n{} in {cwd}",
+                    "exec".style(self.italic).style(self.magenta),
+                    command.style(self.bold),
+                ));
+            }
+            ThreadItemPayload::McpToolCall {
+                id, server, tool, ..
+            } => {
+                let label = format!("{server}/{tool}");
+                self.output.stderr(format_args!(
+                    "{} {} {}",
+                    "mcp:".style(self.bold),
+                    label.style(self.cyan),
+                    "started".style(self.dimmed)
+                ));
+                self.running_mcp_calls
+                    .insert(id.clone(), (label, String::new()));
+            }
+            ThreadItemPayload::WebSearch(item) => {
+                self.output.stderr(format_args!(
+                    "{} {}",
+                    "web search:".style(self.bold),
+                    item.query
+                ));
+            }
+            ThreadItemPayload::FileChange { .. } => {
+                self.output
+                    .stderr(format_args!("{}", "apply patch".style(self.bold)));
+            }
+            ThreadItemPayload::CollabAgentToolCall { tool, .. } => {
+                self.output
+                    .stderr(format_args!("{} {:?}", "collab:".style(self.bold), tool));
+            }
+            _ => {}
+        }
+    }
 
-// Timestamped println helper. The timestamp is styled with self.dimmed.
-#[macro_export]
-macro_rules! ts_println {
-    ($self:ident, $($arg:tt)*) => {{
-        let now = chrono::Utc::now();
-        let formatted = now.format("[%Y-%m-%dT%H:%M:%S]");
-        print!("{} ", formatted.style($self.dimmed));
-        println!($($arg)*);
-    }};
+    fn render_agent_message(&mut self, text: &str) {
+        self.output.stderr(format_args!(
+            "{}\n{}",
+            "codex".style(self.italic).style(self.magenta),
+            text
+        ));
+    }
+
+    fn render_item_completed(&mut self, item: ThreadItemPayload) {
+        match item {
+            ThreadItemPayload::AgentMessage { text, .. } => {
+                self.render_agent_message(&text);
+                self.final_message = Some(text);
+                self.final_message_rendered = true;
+            }
+            ThreadItemPayload::Reasoning {
+                summary, content, ..
+            } => {
+                if self.show_agent_reasoning
+                    && let Some(text) =
+                        reasoning_text(&summary, &content, self.show_raw_agent_reasoning)
+                    && !text.trim().is_empty()
+                {
+                    self.output
+                        .stderr(format_args!("{}", text.style(self.dimmed)));
+                }
+            }
+            ThreadItemPayload::CommandExecution {
+                command: _,
+                aggregated_output,
+                exit_code,
+                status,
+                duration_ms,
+                ..
+            } => {
+                let duration_suffix = duration_ms
+                    .map(|duration_ms| format!(" in {duration_ms}ms"))
+                    .unwrap_or_default();
+                match status {
+                    CommandExecutionStatus::Completed => {
+                        self.output.stderr(format_args!(
+                            "{}",
+                            format!(" succeeded{duration_suffix}:").style(self.green)
+                        ));
+                    }
+                    CommandExecutionStatus::Failed => {
+                        let exit_code = exit_code.unwrap_or(1);
+                        self.output.stderr(format_args!(
+                            "{}",
+                            format!(" exited {exit_code}{duration_suffix}:").style(self.red)
+                        ));
+                    }
+                    CommandExecutionStatus::Declined => {
+                        self.output.stderr(format_args!(
+                            "{}",
+                            format!(" declined{duration_suffix}:").style(self.yellow)
+                        ));
+                    }
+                    CommandExecutionStatus::InProgress => {
+                        self.output.stderr(format_args!(
+                            "{}",
+                            format!(" in progress{duration_suffix}:").style(self.dimmed)
+                        ));
+                    }
+                }
+                if let Some(output) = aggregated_output
+                    && !output.trim().is_empty()
+                {
+                    self.output.stderr(format_args!("{output}"));
+                }
+            }
+            ThreadItemPayload::FileChange {
+                changes, status, ..
+            } => {
+                let status_text = match status {
+                    PatchApplyStatus::Completed => "completed",
+                    PatchApplyStatus::Failed => "failed",
+                    PatchApplyStatus::Declined => "declined",
+                    PatchApplyStatus::InProgress => "in_progress",
+                };
+                self.output.stderr(format_args!(
+                    "{} {}",
+                    "patch:".style(self.bold),
+                    status_text
+                ));
+                for change in changes {
+                    let path = change.display_label(/*cwd*/ None);
+                    self.output
+                        .stderr(format_args!("{}", path.style(self.dimmed)));
+                }
+            }
+            ThreadItemPayload::McpToolCall {
+                id,
+                server,
+                tool,
+                status,
+                error,
+                ..
+            } => {
+                self.running_mcp_calls.remove(&id);
+                let status_text = match status {
+                    McpToolCallStatus::Completed => "completed".style(self.green),
+                    McpToolCallStatus::Failed => "failed".style(self.red),
+                    McpToolCallStatus::InProgress => "in_progress".style(self.dimmed),
+                };
+                self.output.stderr(format_args!(
+                    "{} {} {}",
+                    "mcp:".style(self.bold),
+                    format!("{server}/{tool}").style(self.cyan),
+                    format!("({status_text})").style(self.dimmed)
+                ));
+                if let Some(error) = error {
+                    self.output
+                        .stderr(format_args!("{}", error.message.style(self.red)));
+                }
+            }
+            ThreadItemPayload::WebSearch(item) => {
+                self.output.stderr(format_args!(
+                    "{} {}",
+                    "web search:".style(self.bold),
+                    item.query
+                ));
+            }
+            ThreadItemPayload::ContextCompaction { .. } => {
+                self.output
+                    .stderr(format_args!("{}", "context compacted".style(self.dimmed)));
+            }
+            _ => {}
+        }
+    }
 }
 
 impl EventProcessor for EventProcessorWithHumanOutput {
-    /// Print a concise summary of the effective configuration that will be used
-    /// for the session. This mirrors the information shown in the TUI welcome
-    /// screen.
-    fn print_config_summary(&mut self, config: &Config, prompt: &str) {
-        const VERSION: &str = env!("CARGO_PKG_VERSION");
-        ts_println!(
-            self,
-            "OpenAI Codex v{} (research preview)\n--------",
-            VERSION
-        );
-
-        let entries = create_config_summary_entries(config);
-
-        for (key, value) in entries {
-            println!("{} {}", format!("{key}:").style(self.bold), value);
-        }
-
-        println!("--------");
-
-        // Echo the prompt that will be sent to the agent so it is visible in the
-        // transcript/logs before any events come in. Note the prompt may have been
-        // read from stdin, so it may not be visible in the terminal otherwise.
-        ts_println!(
-            self,
-            "{}\n{}",
-            "User instructions:".style(self.bold).style(self.cyan),
-            prompt
-        );
+    fn output(&mut self) -> &mut crate::event_processor::ExecOutput {
+        &mut self.output
     }
 
-    fn process_event(&mut self, event: Event) -> CodexStatus {
-        let Event { id: _, msg } = event;
-        match msg {
-            EventMsg::Error(ErrorEvent { message }) => {
-                let prefix = "ERROR:".style(self.red);
-                ts_println!(self, "{prefix} {message}");
-            }
-            EventMsg::BackgroundEvent(BackgroundEventEvent { message }) => {
-                ts_println!(self, "{}", message.style(self.dimmed));
-            }
-            EventMsg::StreamError(StreamErrorEvent { message }) => {
-                ts_println!(self, "{}", message.style(self.dimmed));
-            }
-            EventMsg::TaskStarted => {
-                // Ignore.
-            }
-            EventMsg::TaskComplete(TaskCompleteEvent { last_agent_message }) => {
-                if let Some(output_file) = self.last_message_path.as_deref() {
-                    handle_last_message(last_agent_message.as_deref(), output_file);
-                }
-                return CodexStatus::InitiateShutdown;
-            }
-            EventMsg::TokenCount(token_usage) => {
-                ts_println!(self, "tokens used: {}", token_usage.blended_total());
-            }
-            EventMsg::AgentMessageDelta(AgentMessageDeltaEvent { delta }) => {
-                if !self.answer_started {
-                    ts_println!(self, "{}\n", "codex".style(self.italic).style(self.magenta));
-                    self.answer_started = true;
-                }
-                print!("{delta}");
-                #[expect(clippy::expect_used)]
-                std::io::stdout().flush().expect("could not flush stdout");
-            }
-            EventMsg::AgentReasoningDelta(AgentReasoningDeltaEvent { delta }) => {
-                if !self.show_agent_reasoning {
-                    return CodexStatus::Running;
-                }
-                if !self.reasoning_started {
-                    ts_println!(
-                        self,
-                        "{}\n",
-                        "thinking".style(self.italic).style(self.magenta),
-                    );
-                    self.reasoning_started = true;
-                }
-                print!("{delta}");
-                #[expect(clippy::expect_used)]
-                std::io::stdout().flush().expect("could not flush stdout");
-            }
-            EventMsg::AgentReasoningSectionBreak(_) => {
-                if !self.show_agent_reasoning {
-                    return CodexStatus::Running;
-                }
-                println!();
-                #[expect(clippy::expect_used)]
-                std::io::stdout().flush().expect("could not flush stdout");
-            }
-            EventMsg::AgentReasoningRawContent(AgentReasoningRawContentEvent { text }) => {
-                if !self.show_raw_agent_reasoning {
-                    return CodexStatus::Running;
-                }
-                if !self.raw_reasoning_started {
-                    print!("{text}");
-                    #[expect(clippy::expect_used)]
-                    std::io::stdout().flush().expect("could not flush stdout");
-                } else {
-                    println!();
-                    self.raw_reasoning_started = false;
-                }
-            }
-            EventMsg::AgentReasoningRawContentDelta(AgentReasoningRawContentDeltaEvent {
-                delta,
-            }) => {
-                if !self.show_raw_agent_reasoning {
-                    return CodexStatus::Running;
-                }
-                if !self.raw_reasoning_started {
-                    self.raw_reasoning_started = true;
-                }
-                print!("{delta}");
-                #[expect(clippy::expect_used)]
-                std::io::stdout().flush().expect("could not flush stdout");
-            }
-            EventMsg::AgentMessage(AgentMessageEvent { message }) => {
-                // if answer_started is false, this means we haven't received any
-                // delta. Thus, we need to print the message as a new answer.
-                if !self.answer_started {
-                    ts_println!(
-                        self,
-                        "{}\n{}",
-                        "codex".style(self.italic).style(self.magenta),
-                        message,
-                    );
-                } else {
-                    println!();
-                    self.answer_started = false;
-                }
-            }
-            EventMsg::ExecCommandBegin(ExecCommandBeginEvent {
-                call_id,
-                command,
-                cwd,
-                parsed_cmd: _,
-            }) => {
-                self.call_id_to_command.insert(
-                    call_id.clone(),
-                    ExecCommandBegin {
-                        command: command.clone(),
-                    },
-                );
-                ts_println!(
-                    self,
-                    "{} {} in {}",
-                    "exec".style(self.magenta),
-                    escape_command(&command).style(self.bold),
-                    cwd.to_string_lossy(),
-                );
-            }
-            EventMsg::ExecCommandOutputDelta(_) => {}
-            EventMsg::ExecCommandEnd(ExecCommandEndEvent {
-                call_id,
-                aggregated_output,
-                duration,
-                exit_code,
-                ..
-            }) => {
-                let exec_command = self.call_id_to_command.remove(&call_id);
-                let (duration, call) = if let Some(ExecCommandBegin { command, .. }) = exec_command
-                {
-                    (
-                        format!(" in {}", format_duration(duration)),
-                        format!("{}", escape_command(&command).style(self.bold)),
-                    )
-                } else {
-                    ("".to_string(), format!("exec('{call_id}')"))
-                };
-
-                let truncated_output = aggregated_output
-                    .lines()
-                    .take(MAX_OUTPUT_LINES_FOR_EXEC_TOOL_CALL)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                match exit_code {
-                    0 => {
-                        let title = format!("{call} succeeded{duration}:");
-                        ts_println!(self, "{}", title.style(self.green));
-                    }
-                    _ => {
-                        let title = format!("{call} exited {exit_code}{duration}:");
-                        ts_println!(self, "{}", title.style(self.red));
-                    }
-                }
-                println!("{}", truncated_output.style(self.dimmed));
-            }
-            EventMsg::McpToolCallBegin(McpToolCallBeginEvent {
-                call_id: _,
-                invocation,
-            }) => {
-                ts_println!(
-                    self,
-                    "{} {}",
-                    "tool".style(self.magenta),
-                    format_mcp_invocation(&invocation).style(self.bold),
-                );
-            }
-            EventMsg::McpToolCallEnd(tool_call_end_event) => {
-                let is_success = tool_call_end_event.is_success();
-                let McpToolCallEndEvent {
-                    call_id: _,
-                    result,
-                    invocation,
-                    duration,
-                } = tool_call_end_event;
-
-                let duration = format!(" in {}", format_duration(duration));
-
-                let status_str = if is_success { "success" } else { "failed" };
-                let title_style = if is_success { self.green } else { self.red };
-                let title = format!(
-                    "{} {status_str}{duration}:",
-                    format_mcp_invocation(&invocation)
-                );
-
-                ts_println!(self, "{}", title.style(title_style));
-
-                if let Ok(res) = result {
-                    let val: serde_json::Value = res.into();
-                    let pretty =
-                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
-
-                    for line in pretty.lines().take(MAX_OUTPUT_LINES_FOR_EXEC_TOOL_CALL) {
-                        println!("{}", line.style(self.dimmed));
-                    }
-                }
-            }
-            EventMsg::WebSearchBegin(WebSearchBeginEvent { call_id: _, query }) => {
-                ts_println!(self, "🌐 {query}");
-            }
-            EventMsg::PatchApplyBegin(PatchApplyBeginEvent {
-                call_id,
-                auto_approved,
-                changes,
-            }) => {
-                // Store metadata so we can calculate duration later when we
-                // receive the corresponding PatchApplyEnd event.
-                self.call_id_to_patch.insert(
-                    call_id.clone(),
-                    PatchApplyBegin {
-                        start_time: Instant::now(),
-                        auto_approved,
-                    },
-                );
-
-                ts_println!(
-                    self,
-                    "{} auto_approved={}:",
-                    "apply_patch".style(self.magenta),
-                    auto_approved,
-                );
-
-                // Pretty-print the patch summary with colored diff markers so
-                // it's easy to scan in the terminal output.
-                for (path, change) in changes.iter() {
-                    match change {
-                        FileChange::Add { content } => {
-                            let header = format!(
-                                "{} {}",
-                                format_file_change(change),
-                                path.to_string_lossy()
-                            );
-                            println!("{}", header.style(self.magenta));
-                            for line in content.lines() {
-                                println!("{}", line.style(self.green));
-                            }
-                        }
-                        FileChange::Delete => {
-                            let header = format!(
-                                "{} {}",
-                                format_file_change(change),
-                                path.to_string_lossy()
-                            );
-                            println!("{}", header.style(self.magenta));
-                        }
-                        FileChange::Update {
-                            unified_diff,
-                            move_path,
-                        } => {
-                            let header = if let Some(dest) = move_path {
-                                format!(
-                                    "{} {} -> {}",
-                                    format_file_change(change),
-                                    path.to_string_lossy(),
-                                    dest.to_string_lossy()
-                                )
-                            } else {
-                                format!("{} {}", format_file_change(change), path.to_string_lossy())
-                            };
-                            println!("{}", header.style(self.magenta));
-
-                            // Colorize diff lines. We keep file header lines
-                            // (--- / +++) without extra coloring so they are
-                            // still readable.
-                            for diff_line in unified_diff.lines() {
-                                if diff_line.starts_with('+') && !diff_line.starts_with("+++") {
-                                    println!("{}", diff_line.style(self.green));
-                                } else if diff_line.starts_with('-')
-                                    && !diff_line.starts_with("---")
-                                {
-                                    println!("{}", diff_line.style(self.red));
-                                } else {
-                                    println!("{diff_line}");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            EventMsg::PatchApplyEnd(PatchApplyEndEvent {
-                call_id,
-                stdout,
-                stderr,
-                success,
-                ..
-            }) => {
-                let patch_begin = self.call_id_to_patch.remove(&call_id);
-
-                // Compute duration and summary label similar to exec commands.
-                let (duration, label) = if let Some(PatchApplyBegin {
-                    start_time,
-                    auto_approved,
-                }) = patch_begin
-                {
-                    (
-                        format!(" in {}", format_elapsed(start_time)),
-                        format!("apply_patch(auto_approved={auto_approved})"),
-                    )
-                } else {
-                    (String::new(), format!("apply_patch('{call_id}')"))
-                };
-
-                let (exit_code, output, title_style) = if success {
-                    (0, stdout, self.green)
-                } else {
-                    (1, stderr, self.red)
-                };
-
-                let title = format!("{label} exited {exit_code}{duration}:");
-                ts_println!(self, "{}", title.style(title_style));
-                for line in output.lines() {
-                    println!("{}", line.style(self.dimmed));
-                }
-            }
-            EventMsg::TurnDiff(TurnDiffEvent { unified_diff }) => {
-                ts_println!(self, "{}", "turn diff:".style(self.magenta));
-                println!("{unified_diff}");
-            }
-            EventMsg::ExecApprovalRequest(_) => {
-                // Should we exit?
-            }
-            EventMsg::ApplyPatchApprovalRequest(_) => {
-                // Should we exit?
-            }
-            EventMsg::AgentReasoning(agent_reasoning_event) => {
-                if self.show_agent_reasoning {
-                    if !self.reasoning_started {
-                        ts_println!(
-                            self,
-                            "{}\n{}",
-                            "codex".style(self.italic).style(self.magenta),
-                            agent_reasoning_event.text,
-                        );
-                    } else {
-                        println!();
-                        self.reasoning_started = false;
-                    }
-                }
-            }
-            EventMsg::SessionConfigured(session_configured_event) => {
-                let SessionConfiguredEvent {
-                    session_id,
-                    model,
-                    history_log_id: _,
-                    history_entry_count: _,
-                } = session_configured_event;
-
-                ts_println!(
-                    self,
-                    "{} {}",
-                    "codex session".style(self.magenta).style(self.bold),
-                    session_id.to_string().style(self.dimmed)
-                );
-
-                ts_println!(self, "model: {}", model);
-                println!();
-            }
-            EventMsg::PlanUpdate(plan_update_event) => {
-                let UpdatePlanArgs { explanation, plan } = plan_update_event;
-                ts_println!(self, "explanation: {explanation:?}");
-                ts_println!(self, "plan: {plan:?}");
-            }
-            EventMsg::GetHistoryEntryResponse(_) => {
-                // Currently ignored in exec output.
-            }
-            EventMsg::McpListToolsResponse(_) => {
-                // Currently ignored in exec output.
-            }
-            EventMsg::TurnAborted(abort_reason) => match abort_reason.reason {
-                TurnAbortReason::Interrupted => {
-                    ts_println!(self, "task interrupted");
-                }
-                TurnAbortReason::Replaced => {
-                    ts_println!(self, "task aborted: replaced by a new task");
-                }
-            },
-            EventMsg::ShutdownComplete => return CodexStatus::Shutdown,
-            EventMsg::ConversationHistory(_) => {}
+    fn print_config_summary(
+        &mut self,
+        config: &Config,
+        prompt: &str,
+        session_configured_event: &SessionConfiguredEvent,
+        workspace_roots: &[PathUri],
+    ) {
+        const VERSION: &str = env!("CARGO_PKG_VERSION");
+        self.output
+            .stderr(format_args!("OpenAI Codex v{VERSION}\n--------"));
+        for (key, value) in
+            config_summary_entries(config, session_configured_event, workspace_roots)
+        {
+            self.output.stderr(format_args!(
+                "{} {}",
+                format!("{key}:").style(self.bold),
+                value
+            ));
         }
+        self.output.stderr(format_args!("--------"));
+        self.output
+            .stderr(format_args!("{}\n{}", "user".style(self.cyan), prompt));
+    }
+
+    fn print_thread_started(&mut self, thread_id: &str) {
+        self.output.stderr(format_args!("thread id: {thread_id}"));
+    }
+
+    fn process_server_notification(&mut self, notification: ServerNotification) -> CodexStatus {
+        match notification {
+            ServerNotification::ConfigWarning(notification) => {
+                let details = notification
+                    .details
+                    .map(|details| format!(" ({details})"))
+                    .unwrap_or_default();
+                self.output.stderr(format_args!(
+                    "{} {}{}",
+                    "warning:".style(self.yellow).style(self.bold),
+                    notification.summary,
+                    details
+                ));
+                CodexStatus::Running
+            }
+            ServerNotification::Warning(notification) => self.process_warning(notification.message),
+            ServerNotification::AuthRecoveryStarted(notification) => {
+                self.output.stderr(format_args!("{}", notification.message));
+                CodexStatus::Running
+            }
+            ServerNotification::AuthRecoveryCompleted(notification) => {
+                self.output
+                    .stderr(format_args!("{}", notification.message.style(self.green)));
+                CodexStatus::Running
+            }
+            ServerNotification::Error(notification) => {
+                self.render_turn_error(&notification.error);
+                CodexStatus::Running
+            }
+            ServerNotification::DeprecationNotice(notification) => {
+                self.output.stderr(format_args!(
+                    "{} {}",
+                    "deprecated:".style(self.yellow).style(self.bold),
+                    notification.summary
+                ));
+                if let Some(details) = notification.details {
+                    self.output
+                        .stderr(format_args!("{}", details.style(self.dimmed)));
+                }
+                CodexStatus::Running
+            }
+            ServerNotification::HookStarted(notification) => {
+                self.output.stderr(format_args!(
+                    "{} {}",
+                    "hook:".style(self.bold),
+                    format!("{:?}", notification.run.event_name).style(self.dimmed)
+                ));
+                CodexStatus::Running
+            }
+            ServerNotification::HookCompleted(notification) => {
+                self.output.stderr(format_args!(
+                    "{} {} {:?}",
+                    "hook:".style(self.bold),
+                    format!("{:?}", notification.run.event_name).style(self.dimmed),
+                    notification.run.status
+                ));
+                CodexStatus::Running
+            }
+            ServerNotification::ItemStarted(notification) => {
+                self.render_item_started(&notification.item.payload);
+                CodexStatus::Running
+            }
+            ServerNotification::McpToolCallProgress(progress) => {
+                let message =
+                    sanitize_terminal_text(progress.message.into()).replace(['\n', '\t'], " ");
+                if let Some((label, last_message)) =
+                    self.running_mcp_calls.get_mut(&progress.item_id)
+                    && !message.trim().is_empty()
+                    && *last_message != message
+                {
+                    *last_message = message;
+                    self.output.stderr(format_args!(
+                        "{} {} {}",
+                        "mcp:".style(self.bold),
+                        label.style(self.cyan),
+                        last_message.style(self.dimmed)
+                    ));
+                }
+                CodexStatus::Running
+            }
+            ServerNotification::ItemCompleted(notification) => {
+                self.render_item_completed(notification.item.payload);
+                CodexStatus::Running
+            }
+            ServerNotification::ModelRerouted(notification) => {
+                self.output.stderr(format_args!(
+                    "{} {} -> {}",
+                    "model rerouted:".style(self.yellow).style(self.bold),
+                    notification.from_model,
+                    notification.to_model
+                ));
+                CodexStatus::Running
+            }
+            ServerNotification::ModelVerification(_) => CodexStatus::Running,
+            ServerNotification::ThreadTokenUsageUpdated(notification) => {
+                self.last_total_token_usage = Some(notification.token_usage);
+                CodexStatus::Running
+            }
+            ServerNotification::TurnCompleted(notification) => match notification.turn.status {
+                TurnStatus::Completed => {
+                    let rendered_message = self
+                        .final_message_rendered
+                        .then(|| self.final_message.clone())
+                        .flatten();
+                    if let Some(final_message) =
+                        final_message_from_turn_items(notification.turn.items.as_slice())
+                    {
+                        self.final_message_rendered =
+                            rendered_message.as_deref() == Some(final_message.as_str());
+                        self.final_message = Some(final_message);
+                    }
+                    self.emit_final_message_on_shutdown = true;
+                    CodexStatus::InitiateShutdown
+                }
+                TurnStatus::Failed => {
+                    self.final_message = None;
+                    self.final_message_rendered = false;
+                    self.emit_final_message_on_shutdown = false;
+                    if let Some(error) = notification.turn.error {
+                        self.render_turn_error(&error);
+                    }
+                    CodexStatus::InitiateShutdown
+                }
+                TurnStatus::Interrupted => {
+                    self.final_message = None;
+                    self.final_message_rendered = false;
+                    self.emit_final_message_on_shutdown = false;
+                    self.output
+                        .stderr(format_args!("{}", "turn interrupted".style(self.dimmed)));
+                    CodexStatus::InitiateShutdown
+                }
+                TurnStatus::InProgress => CodexStatus::Running,
+            },
+            ServerNotification::TurnDiffUpdated(notification) => {
+                if notification.diff != self.last_turn_diff && !notification.diff.trim().is_empty()
+                {
+                    self.output.stderr(format_args!("{}", notification.diff));
+                }
+                // Remember empty updates too, so a restored diff is rendered again.
+                self.last_turn_diff = notification.diff;
+                CodexStatus::Running
+            }
+            ServerNotification::TurnPlanUpdated(notification) => {
+                if let Some(explanation) = notification.explanation {
+                    self.output
+                        .stderr(format_args!("{}", explanation.style(self.italic)));
+                }
+                for step in notification.plan {
+                    match step.status {
+                        codex_app_server_protocol::TurnPlanStepStatus::Completed => {
+                            self.output.stderr(format_args!(
+                                "  {} {}",
+                                "✓".style(self.green),
+                                step.step
+                            ));
+                        }
+                        codex_app_server_protocol::TurnPlanStepStatus::InProgress => {
+                            self.output.stderr(format_args!(
+                                "  {} {}",
+                                "→".style(self.cyan),
+                                step.step
+                            ));
+                        }
+                        codex_app_server_protocol::TurnPlanStepStatus::Pending => {
+                            self.output.stderr(format_args!(
+                                "  {} {}",
+                                "•".style(self.dimmed),
+                                step.step.style(self.dimmed)
+                            ));
+                        }
+                    }
+                }
+                CodexStatus::Running
+            }
+            ServerNotification::TurnStarted(_) => {
+                // A continuation skips shutdown, where recovered messages normally print.
+                if let Some(message) = self.final_message.take()
+                    && !self.final_message_rendered
+                {
+                    self.render_agent_message(&message);
+                }
+                self.final_message_rendered = false;
+                self.running_mcp_calls.clear();
+                self.last_turn_diff.clear();
+                CodexStatus::Running
+            }
+            _ => CodexStatus::Running,
+        }
+    }
+
+    fn process_warning(&mut self, message: String) -> CodexStatus {
+        self.output.stderr(format_args!(
+            "{} {message}",
+            "warning:".style(self.yellow).style(self.bold)
+        ));
         CodexStatus::Running
     }
-}
 
-fn escape_command(command: &[String]) -> String {
-    try_join(command.iter().map(|s| s.as_str())).unwrap_or_else(|_| command.join(" "))
-}
+    fn print_final_output(&mut self, output: Option<BoundOutput>) -> anyhow::Result<()> {
+        let print_to_stdout = should_print_final_message_to_stdout(
+            self.emit_final_message_on_shutdown
+                .then_some(self.final_message.as_deref())
+                .flatten(),
+            std::io::stdout().is_terminal(),
+            std::io::stderr().is_terminal(),
+        );
+        let output_result = if self.emit_final_message_on_shutdown
+            && let (Some(path), Some(file)) = (self.last_message_path.as_deref(), output)
+            && !(print_to_stdout && file.is_stdout())
+        {
+            self.output
+                .handle_last_message(self.final_message.as_deref(), path, file)
+        } else {
+            Ok(())
+        };
 
-fn format_file_change(change: &FileChange) -> &'static str {
-    match change {
-        FileChange::Add { .. } => "A",
-        FileChange::Delete => "D",
-        FileChange::Update {
-            move_path: Some(_), ..
-        } => "R",
-        FileChange::Update {
-            move_path: None, ..
-        } => "M",
+        if let Some(usage) = &self.last_total_token_usage {
+            self.output.stderr(format_args!(
+                "{}\n{}",
+                "tokens used".style(self.dimmed),
+                format_with_separators(blended_total(usage))
+            ));
+        }
+
+        if print_to_stdout && let Some(message) = self.final_message.as_deref() {
+            self.output.stdout(message.to_owned());
+        } else if should_print_final_message_to_tty(
+            self.emit_final_message_on_shutdown
+                .then_some(self.final_message.as_deref())
+                .flatten(),
+            self.final_message_rendered,
+            std::io::stdout().is_terminal(),
+            std::io::stderr().is_terminal(),
+        ) && let Some(message) = self.final_message.as_deref()
+        {
+            self.output.stderr(format_args!(
+                "{}\n{}",
+                "codex".style(self.italic).style(self.magenta),
+                message
+            ));
+        }
+        output_result
     }
 }
 
-fn format_mcp_invocation(invocation: &McpInvocation) -> String {
-    // Build fully-qualified tool name: server.tool
-    let fq_tool_name = format!("{}.{}", invocation.server, invocation.tool);
+fn config_summary_entries(
+    config: &Config,
+    session_configured_event: &SessionConfiguredEvent,
+    workspace_roots: &[PathUri],
+) -> Vec<(&'static str, String)> {
+    let mut entries = vec![
+        (
+            "workdir",
+            session_configured_event.cwd.display().to_string(),
+        ),
+        ("model", session_configured_event.model.clone()),
+        (
+            "provider",
+            session_configured_event.model_provider_id.clone(),
+        ),
+        (
+            "approval",
+            session_configured_event.approval_policy.to_string(),
+        ),
+        (
+            "sandbox",
+            summarize_permission_profile(
+                &session_configured_event.permission_profile,
+                &PathUri::from_abs_path(&session_configured_event.cwd),
+                workspace_roots,
+            ),
+        ),
+    ];
+    if config.model_provider.wire_api == WireApi::Responses {
+        entries.push((
+            "reasoning effort",
+            session_configured_event
+                .reasoning_effort
+                .as_ref()
+                .map(std::string::ToString::to_string)
+                .unwrap_or_else(|| "none".to_string()),
+        ));
+        entries.push((
+            "reasoning summaries",
+            config
+                .model_reasoning_summary
+                .map(|summary| summary.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+        ));
+    }
+    entries.push((
+        "session id",
+        session_configured_event.session_id.to_string(),
+    ));
+    entries
+}
 
-    // Format arguments as compact JSON so they fit on one line.
-    let args_str = invocation
-        .arguments
-        .as_ref()
-        .map(|v: &serde_json::Value| serde_json::to_string(v).unwrap_or_else(|_| v.to_string()))
-        .unwrap_or_default();
-
-    if args_str.is_empty() {
-        format!("{fq_tool_name}()")
+fn reasoning_text(
+    summary: &[String],
+    content: &[String],
+    show_raw_agent_reasoning: bool,
+) -> Option<String> {
+    let entries = if show_raw_agent_reasoning && !content.is_empty() {
+        content
     } else {
-        format!("{fq_tool_name}({args_str})")
+        summary
+    };
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries.join("\n"))
     }
 }
+
+fn final_message_from_turn_items(
+    items: &[impl std::borrow::Borrow<ThreadItemPayload>],
+) -> Option<String> {
+    items
+        .iter()
+        .rev()
+        .find_map(|item| match item.borrow() {
+            ThreadItemPayload::AgentMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            items.iter().rev().find_map(|item| match item.borrow() {
+                ThreadItemPayload::Plan { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        })
+}
+
+fn blended_total(usage: &ThreadTokenUsage) -> i64 {
+    let cached_input = usage.total.cached_input_tokens.max(0);
+    let non_cached_input = (usage.total.input_tokens - cached_input).max(0);
+    (non_cached_input + usage.total.output_tokens.max(0)).max(0)
+}
+
+fn should_print_final_message_to_stdout(
+    final_message: Option<&str>,
+    stdout_is_terminal: bool,
+    stderr_is_terminal: bool,
+) -> bool {
+    final_message.is_some() && !(stdout_is_terminal && stderr_is_terminal)
+}
+
+fn should_print_final_message_to_tty(
+    final_message: Option<&str>,
+    final_message_rendered: bool,
+    stdout_is_terminal: bool,
+    stderr_is_terminal: bool,
+) -> bool {
+    final_message.is_some() && !final_message_rendered && stdout_is_terminal && stderr_is_terminal
+}
+
+#[cfg(test)]
+#[path = "event_processor_with_human_output_tests.rs"]
+mod tests;
